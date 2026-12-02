@@ -44,6 +44,9 @@ PARAMETERS = {
     "safe_layers_inner": 0,            # just outside the shape being kept
     "safe_edge_gap_um": 0.0,           # extra gap the fill keeps from that shape;
                                        # negative lets the fill cut into it
+    "isolation_width_um": 2.0,         # width of the band cut around the keep shape first
+    "drift_allowance_um": 1.0,         # how far each band scan runs past its corners, and
+                                       # how far the fill overlaps the band
 
     # Line scans
     "linescan_points": 2,

@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 Point = Tuple[float, float]
 
 FLAGS = ("work_mode", "cut_mode")
-SWITCHES = ("fill_vertical", "zigzag_safe_edge")
+SWITCHES = ("fill_vertical", "zigzag_safe_edge", "isolate_first")
 OUTLINES = (("REMOVE_OUTLINE", "remove_pts"), ("KEEP_OUTLINE", "keep_pts"))
 
 

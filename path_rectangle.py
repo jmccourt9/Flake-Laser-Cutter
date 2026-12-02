@@ -121,7 +121,8 @@ def rect_regions(params: Dict[str, float], mode: Mode) -> Tuple[List[Point], Lis
 
 def build_plan_rectangle(params: Dict[str, float], mode: Mode,
                          vertical_fill: bool = False,
-                         zigzag_safe_edge: bool = False) -> PlanResult:
+                         zigzag_safe_edge: bool = False,
+                         isolate_first: bool = False) -> PlanResult:
     cx, cy = params["center_x"], params["center_y"]
     w, h = params["rect_w"], params["rect_h"]
     kerf = params["kerf_width"]
@@ -134,7 +135,8 @@ def build_plan_rectangle(params: Dict[str, float], mode: Mode,
         # zigzag applies there; in REMOVE there is nothing to protect.
         from path_free import build_plan_free
         safe, remove = rect_regions(params, mode)
-        return build_plan_free(params, safe, remove, vertical_fill, zigzag_safe_edge)
+        return build_plan_free(params, safe, remove, vertical_fill, zigzag_safe_edge,
+                               isolate_first and mode == Mode.CUTOUT)
 
     beam, overlap, margin = params["beam_size"], params["overlap"], params["beam_margin_um"]
     if mode == Mode.REMOVE:

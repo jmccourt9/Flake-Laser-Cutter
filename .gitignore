@@ -24,3 +24,6 @@ AI_speed_analysis/
 
 # Lab-only probe scripts
 calibration_of_device/
+
+# Test runner cache
+.pytest_cache/

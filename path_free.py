@@ -18,6 +18,7 @@ Given a REMOVE polygon and an optional SAFE polygon to protect:
 All offsets are mitre-joined, so a straight drawn edge stays a straight cut.
 """
 
+import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -31,6 +32,7 @@ from plan_types import (
 try:
     from shapely.geometry import Polygon, LineString
     from shapely.geometry import Point as _SPoint
+    from shapely.geometry.polygon import orient
     from shapely.ops import unary_union, polygonize
     from shapely.prepared import prep
     SHAPELY_AVAILABLE = True
@@ -407,6 +409,69 @@ def _emit_outline(rings: List[List[Point]], ops: List[SegmentOp],
     return cursor
 
 
+def _has_sharp_convex_corner(shape, limit_deg: float) -> bool:
+    """True if any convex vertex of the polygon(s) has an interior angle below
+    `limit_deg`."""
+    for poly in getattr(shape, "geoms", [shape]):
+        if poly.geom_type != "Polygon" or poly.is_empty:
+            continue
+        pts = list(orient(poly).exterior.coords)[:-1]
+        n = len(pts)
+        for i in range(n):
+            p, q, nx = pts[i - 1], pts[i], pts[(i + 1) % n]
+            u = (p[0] - q[0], p[1] - q[1])
+            v = (nx[0] - q[0], nx[1] - q[1])
+            cross = v[0] * u[1] - v[1] * u[0]   # > 0 for a convex vertex of a CCW ring
+            if cross <= 0:
+                continue
+            ang = math.degrees(math.atan2(cross, u[0] * v[0] + u[1] * v[1]))
+            if ang < limit_deg:
+                return True
+    return False
+
+
+def _overshoot_edge(a: Point, b: Point, e: float, clip) -> Optional[Tuple[Point, Point]]:
+    """The line scan for band edge a->b: the edge extended `e` past both ends so
+    that drift cannot open a gap where two scans meet, then clipped to `clip`.
+    At a convex corner the extension lies in the legal region and survives; at a
+    concave corner it points into the kept shape's exclusion zone and is clipped
+    away. Clipping can also split the line; only the piece holding the original
+    edge is kept. Oriented a->b, or None if nothing is left."""
+    length = _dist(a, b)
+    if length < 1e-12:
+        return None
+    u = ((b[0] - a[0]) / length, (b[1] - a[1]) / length)
+    ext = LineString([(a[0] - e * u[0], a[1] - e * u[1]),
+                      (b[0] + e * u[0], b[1] + e * u[1])]).intersection(clip)
+    mid = _SPoint((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+    pieces = [g for g in getattr(ext, "geoms", [ext])
+              if g.geom_type == "LineString" and not g.is_empty]
+    for piece in pieces:
+        if piece.distance(mid) <= _TOL:
+            p0, p1 = piece.coords[0][:2], piece.coords[-1][:2]
+            if (p1[0] - p0[0]) * u[0] + (p1[1] - p0[1]) * u[1] < 0:
+                p0, p1 = p1, p0
+            return (p0, p1)
+    return None
+
+
+def _emit_band(rings: List[List[Point]], ops: List[SegmentOp],
+               cursor: Optional[Point], e: float, clip) -> Optional[Point]:
+    """One line scan per edge of each ring. Consecutive scans cross rather than
+    meet at a vertex (each overshoots the corner), so each is its own laser-off
+    move to the next scan's start instead of a continuous polyline."""
+    for ring in rings:
+        for i in range(1, len(ring)):
+            scan = _overshoot_edge(ring[i - 1], ring[i], e, clip)
+            if scan is None:
+                continue
+            if cursor is not None and _dist(cursor, scan[0]) > 1e-10:
+                ops.append(SegmentOp(cursor, scan[0], False, PassType.TRAVEL, FAST))
+            ops.append(SegmentOp(scan[0], scan[1], True, PassType.OUTLINE, SAFE))
+            cursor = scan[1]
+    return cursor
+
+
 def _legal_corner(a: Point, b: Point, floor: float, region_test) -> Optional[Point]:
     """Corner of a two-leg axis-aligned laser-on path from a to b that stays
     inside the fill region, or None if the laser has to go off for the jump.
@@ -716,12 +781,23 @@ def leftover_um2(waypoints, safe_pts: List[Point], remove_pts: List[Point],
     return float(geom.cut_region.difference(unary_union(burn)).area)
 
 
+def isolation_ring_count(width: float, beam_size: float, spacing: float) -> int:
+    """How many rings an isolation band of `width` needs.
+
+    One ring is one spot wide and each further ring adds one line spacing, so the
+    band is `beam_size + (n - 1) * spacing` wide. The 1e-9 slack keeps a width
+    that is an exact multiple from rounding up to an extra ring on float noise.
+    """
+    return max(1, math.ceil((width - beam_size) / spacing - 1e-9) + 1)
+
+
 def build_plan_free(
     params: Dict[str, float],
     safe_poly_pts: List[Point],
     remove_poly_pts: List[Point],
     vertical_fill: bool = False,
     zigzag_safe_edge: bool = False,
+    isolate_first: bool = False,
 ) -> PlanResult:
     beam_size = params["beam_size"]
     r = beam_size / 2.0
@@ -731,10 +807,36 @@ def build_plan_free(
         raise ValueError("Overlap must be smaller than the spot size.")
     outer_layers = int(params["safe_layers_outer"])
     inner_layers = int(params["safe_layers_inner"])
+    safe_edge_gap = params["safe_edge_gap_um"]
 
     geom = prepare_free_geometry(safe_poly_pts, remove_poly_pts,
                                  beam_size, params["beam_margin_um"])
     warnings = list(geom.warnings)
+
+    if isolate_first:
+        if geom.safe_poly.is_empty:
+            raise ValueError("Isolate first needs an area to keep.")
+        iso_width = params["isolation_width_um"]
+        if iso_width < beam_size:
+            raise ValueError(
+                f"Isolation width must be at least the spot size ({beam_size:.3g} µm).")
+        # Past this limit the fill's closest centreline (B - e - m from the kept
+        # shape) would be less than the clearance c away from it, and
+        # _assert_ops_legal would raise.
+        tip_deg = math.degrees(2.0 * math.asin(1.0 / _MITRE["mitre_limit"]))
+        if _has_sharp_convex_corner(geom.safe_poly, tip_deg):
+            warnings.append(
+                f"The area to keep has a corner sharper than about {tip_deg:.1f}°: a "
+                "small patch of material ahead of that tip will be left uncut. It is "
+                "enclosed by the isolation band, so the domain is still isolated.")
+        drift_limit = iso_width - r - max(0.0, spacing - r)
+        # Tiny slack: the limit itself is a legal value and float noise must not reject it.
+        if not 0.0 <= params["drift_allowance_um"] <= drift_limit + 1e-9:
+            raise ValueError(
+                f"Drift allowance must be between 0 and {drift_limit:.3g} µm "
+                "(isolation width minus half the spot size and the fill row margin).")
+        # The band replaces what these settings were for, so they must not act.
+        inner_layers, safe_edge_gap, zigzag_safe_edge = 0, 0.0, False
 
     ops: List[SegmentOp] = []
     cursor: Optional[Point] = None
@@ -745,18 +847,32 @@ def build_plan_free(
     # Only layers on the fill's own side push it back; a mirrored one sits past
     # the edge and leaves the fill where it was.
     outer_setback = max(outer_layers, 0) * spacing
-    inner_setback = max(inner_layers, 0) * spacing + params["safe_edge_gap_um"]
+    inner_setback = max(inner_layers, 0) * spacing + safe_edge_gap
     # Built from the two edges separately rather than by cutting into `legal`,
     # because safe_edge_gap_um is allowed to be negative: the fill then comes
     # closer to the shape being kept than the clearance, which is how you cut
     # into it. For a gap of zero or more this is exactly `legal` cut back.
     safe_clearance = geom.clearance + inner_setback
+    if isolate_first:
+        # The fill stops partway into the band (outer edge B) and is cut back by
+        # B - e - m, so its beam footprints overlap the band by at least the drift
+        # allowance e. Row quantisation is the reason for m: fill rows are anchored
+        # to the fill region's bounds, so the row nearest a band edge can sit up to
+        # one pitch inside it, and its footprint covers only r of that. Cutting back
+        # a further m = s - r keeps the overlap at least e.
+        e = params["drift_allowance_um"]
+        n_rings = isolation_ring_count(iso_width, beam_size, spacing)
+        band_edge = geom.clearance + (n_rings - 1) * spacing + r
+        m = max(0.0, spacing - r)
+        safe_clearance = band_edge - e - m
 
     # A mirrored layer is the user asking to cut that far past an edge, which is
     # what a negative clearance means to the legality check.
     allow_safe, allow_remove = min(geom.clearance, safe_clearance), geom.clearance
     if inner_layers < 0:
         allow_safe = min(allow_safe, -(geom.clearance + (-inner_layers - 1) * spacing))
+    if isolate_first:
+        allow_safe = geom.clearance   # the band stays on the legal boundary
     if outer_layers < 0:
         allow_remove = min(allow_remove, -(geom.clearance + (-outer_layers - 1) * spacing))
 
@@ -773,8 +889,30 @@ def build_plan_free(
     # it would reach the other edge's material.
     legal_clip = geom.legal.buffer(_TOL)
     mirror_clip = _allowed_region(geom, allow_safe, allow_remove)
-    for poly, layers, sign in ((geom.remove_poly, outer_layers, -1.0),
-                               (geom.safe_poly, inner_layers, 1.0)):
+    layer_sets = [(geom.remove_poly, outer_layers, -1.0),
+                  (geom.safe_poly, inner_layers, 1.0)]
+    if isolate_first:
+        # The band replaces the inner layers: it is cut first so the kept flake
+        # is detached before anything else is touched.
+        closed = []
+        for k in range(n_rings):
+            paths = _offset_paths(geom.safe_poly, geom.clearance + k * spacing,
+                                  legal_clip, beam_size)
+            if not paths:
+                break
+            closed.append(all(_dist(p[0], p[-1]) < 1e-12 for p in paths))
+            cursor = _emit_band(_order_paths(paths, cursor), ops, cursor, e, legal_clip)
+        if not closed or not closed[0]:
+            warnings.append(
+                "The area to keep is too close to, or outside, the edge of the area "
+                "to remove, so it cannot be fully isolated: the isolation band is "
+                "open there.")
+        elif sum(closed) < n_rings:
+            warnings.append(
+                "The isolation band is thinner than asked in places: only "
+                f"{sum(closed)} of {n_rings} rings close all the way round.")
+        layer_sets = layer_sets[:1]
+    for poly, layers, sign in layer_sets:
         mirrored = layers < 0
         for k in range(abs(layers)):
             d = (-sign if mirrored else sign) * (geom.clearance + k * spacing)
